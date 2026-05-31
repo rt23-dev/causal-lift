@@ -1,87 +1,108 @@
-import { useState } from "react";
-import { analyze, loadSampleData, uploadCSVs } from "./api";
-import Dashboard from "./components/Dashboard";
-import Upload from "./components/Upload";
-import type { AnalysisResult, AppStage, ParsedData } from "./types";
+import { useCallback, useEffect, useState } from "react";
+import { getCurrentUser, type User } from "./api";
+import Dashboard from "./pages/Dashboard";
+import ExperimentView from "./pages/ExperimentView";
+import Login from "./pages/Login";
+import NewHoldout from "./pages/NewHoldout";
+import VerifyLink from "./pages/VerifyLink";
+
+type Route =
+  | { name: "login" }
+  | { name: "verify" }
+  | { name: "dashboard" }
+  | { name: "new_holdout" }
+  | { name: "experiment"; id: string };
+
+function routeFromUrl(): Route {
+  const params = new URLSearchParams(window.location.search);
+  if (params.get("token")) return { name: "verify" };
+  const path = window.location.pathname;
+  if (path.startsWith("/experiments/")) {
+    return { name: "experiment", id: path.split("/")[2] };
+  }
+  if (path === "/new") return { name: "new_holdout" };
+  return { name: "dashboard" };
+}
+
+function pushRoute(r: Route) {
+  let url = "/";
+  if (r.name === "new_holdout") url = "/new";
+  if (r.name === "experiment") url = `/experiments/${r.id}`;
+  window.history.pushState({}, "", url);
+}
 
 export default function App() {
-  const [stage, setStage] = useState<AppStage>({ kind: "upload" });
+  const [user, setUser] = useState<User | null | "loading">("loading");
+  const [route, setRoute] = useState<Route>(() => routeFromUrl());
 
-  async function handleUpload(
-    spendFile: File,
-    salesFile: File,
-    contributionMargin: number
-  ) {
-    setStage({ kind: "uploading" });
-    try {
-      const data = await uploadCSVs(spendFile, salesFile);
-      await runAnalysis(data, contributionMargin);
-    } catch (e) {
-      setStage({ kind: "error", message: (e as Error).message });
-    }
-  }
+  useEffect(() => {
+    const handler = () => setRoute(routeFromUrl());
+    window.addEventListener("popstate", handler);
+    return () => window.removeEventListener("popstate", handler);
+  }, []);
 
-  async function handleSampleData(contributionMargin: number) {
-    setStage({ kind: "uploading" });
-    try {
-      const data = await loadSampleData();
-      await runAnalysis(data, contributionMargin);
-    } catch (e) {
-      setStage({ kind: "error", message: (e as Error).message });
-    }
-  }
+  useEffect(() => {
+    getCurrentUser().then(setUser);
+  }, []);
 
-  async function runAnalysis(data: ParsedData, contributionMargin: number) {
-    setStage({ kind: "analyzing", data, contributionMargin });
-    try {
-      const result: AnalysisResult = await analyze(data, contributionMargin);
-      // Pass ground truth through for sample-data verification
-      if (data._ground_truth) result._ground_truth = data._ground_truth;
-      setStage({ kind: "results", data, result });
-    } catch (e) {
-      setStage({ kind: "error", message: (e as Error).message });
-    }
-  }
+  const go = useCallback((r: Route) => {
+    pushRoute(r);
+    setRoute(r);
+  }, []);
 
-  function reset() {
-    setStage({ kind: "upload" });
-  }
-
-  if (stage.kind === "uploading") {
-    return <Spinner label="Parsing your CSV files…" sub="Validating columns and types." />;
-  }
-
-  if (stage.kind === "analyzing") {
+  if (user === "loading") {
     return (
-      <Spinner
-        label="Running causal analysis…"
-        sub={`Fitting Diff-in-Diff model on ${stage.data.summary.days} days × ${stage.data.summary.channels.length} channels.`}
+      <div className="min-h-screen flex items-center justify-center">
+        <div className="w-10 h-10 rounded-full border-4 border-indigo-200 border-t-indigo-600 animate-spin" />
+      </div>
+    );
+  }
+
+  if (route.name === "verify") {
+    return (
+      <VerifyLink
+        onAuthenticated={() => {
+          getCurrentUser().then((u) => {
+            setUser(u);
+            go({ name: "dashboard" });
+          });
+        }}
       />
     );
   }
 
-  if (stage.kind === "results") {
-    return <Dashboard result={stage.result} data={stage.data} onReset={reset} />;
+  if (!user) {
+    return <Login />;
   }
 
-  const error = stage.kind === "error" ? stage.message : null;
+  if (route.name === "new_holdout") {
+    return (
+      <NewHoldout
+        onBack={() => go({ name: "dashboard" })}
+        onCreated={(id) => go({ name: "experiment", id })}
+      />
+    );
+  }
+
+  if (route.name === "experiment") {
+    return (
+      <ExperimentView
+        experimentId={route.id}
+        onBack={() => go({ name: "dashboard" })}
+        onCreated={(id) => go({ name: "experiment", id })}
+      />
+    );
+  }
 
   return (
-    <Upload
-      onUpload={handleUpload}
-      onUseSample={handleSampleData}
-      loading={false}
-      error={error}
+    <Dashboard
+      user={user}
+      onSignOut={() => {
+        setUser(null);
+        go({ name: "dashboard" });
+      }}
+      onNewHoldout={() => go({ name: "new_holdout" })}
+      onOpen={(id) => go({ name: "experiment", id })}
     />
-  );
-}
-
-function Spinner({ label, sub }: { label: string; sub: string }) {
-  return (
-    <div className="min-h-screen flex flex-col items-center justify-center gap-4">
-      <div className="w-10 h-10 rounded-full border-4 border-indigo-200 border-t-indigo-600 animate-spin" />
-      <p className="font-semibold text-slate-700">{label}</p>
-      <p className="text-sm text-slate-400">{sub}</p>
-    </div>
   );
 }

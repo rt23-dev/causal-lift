@@ -1,9 +1,12 @@
-import type { AnalysisResult, ParsedData } from "./types";
+/** Typed API client for the playground backend (cookies handle auth). */
 
-// Configurable via VITE_API_BASE_URL env var — set in .env.local for non-localhost deployments
 const BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
-async function handleResponse<T>(res: Response): Promise<T> {
+async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  const res = await fetch(`${BASE}${path}`, {
+    credentials: "include",
+    ...opts,
+  });
   if (!res.ok) {
     let msg: string;
     try {
@@ -17,31 +20,140 @@ async function handleResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function uploadCSVs(spendFile: File, salesFile: File): Promise<ParsedData> {
-  const form = new FormData();
-  form.append("spend_file", spendFile);
-  form.append("sales_file", salesFile);
-  const res = await fetch(`${BASE}/upload`, { method: "POST", body: form });
-  return handleResponse<ParsedData>(res);
+// ── Auth ──────────────────────────────────────────────────────────────────────
+
+export interface User {
+  id: number;
+  email: string;
 }
 
-export async function analyze(
-  data: ParsedData,
-  contributionMargin: number
-): Promise<AnalysisResult> {
-  const res = await fetch(`${BASE}/analyze`, {
+export async function requestMagicLink(email: string): Promise<void> {
+  await request("/auth/request-link", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      spend_data: data.spend_data,
-      sales_data: data.sales_data,
-      contribution_margin: contributionMargin,
-    }),
+    body: JSON.stringify({ email }),
   });
-  return handleResponse<AnalysisResult>(res);
 }
 
-export async function loadSampleData(): Promise<ParsedData> {
-  const res = await fetch(`${BASE}/sample-data`);
-  return handleResponse<ParsedData>(res);
+export async function verifyMagicLink(token: string): Promise<User> {
+  const res = await request<{ user: User }>(`/auth/verify?token=${encodeURIComponent(token)}`);
+  return res.user;
+}
+
+export async function getCurrentUser(): Promise<User | null> {
+  try {
+    const res = await request<{ user: User }>("/auth/me");
+    return res.user;
+  } catch {
+    return null;
+  }
+}
+
+export async function logout(): Promise<void> {
+  await request("/auth/logout", { method: "POST" });
+}
+
+// ── Experiments ───────────────────────────────────────────────────────────────
+
+export type ExperimentType = "mmm" | "holdout_design" | "holdout_result";
+export type ExperimentState = "designed" | "completed";
+
+export interface ExperimentSummary {
+  id: string;
+  name: string;
+  type: ExperimentType;
+  state: ExperimentState;
+  parent_id: string | null;
+  is_public: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Experiment extends ExperimentSummary {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  payload: any;
+  user_id: number;
+}
+
+export async function listExperiments(): Promise<ExperimentSummary[]> {
+  const res = await request<{ experiments: ExperimentSummary[] }>("/experiments");
+  return res.experiments;
+}
+
+export async function getExperiment(id: string): Promise<Experiment> {
+  const res = await request<{ experiment: Experiment }>(`/experiments/${id}`);
+  return res.experiment;
+}
+
+export async function updateExperiment(
+  id: string,
+  patch: { name?: string; is_public?: boolean }
+): Promise<Experiment> {
+  const res = await request<{ experiment: Experiment }>(`/experiments/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  return res.experiment;
+}
+
+export async function deleteExperiment(id: string): Promise<void> {
+  await request(`/experiments/${id}`, { method: "DELETE" });
+}
+
+// ── Holdout — design ──────────────────────────────────────────────────────────
+
+export interface HoldoutDesignConfig {
+  name: string;
+  n_treated: number;
+  duration_weeks: number;
+  expected_lift_pct: number;
+  significance_level: number;
+  unit_column: string;
+  treated_units?: string[];
+}
+
+export async function designHoldout(
+  baselineFile: File,
+  config: HoldoutDesignConfig
+): Promise<Experiment> {
+  const form = new FormData();
+  form.append("baseline_file", baselineFile);
+  form.append("req", JSON.stringify(config));
+  const res = await fetch(`${BASE}/holdout/design`, {
+    method: "POST",
+    body: form,
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const body = await res.json();
+  return body.experiment;
+}
+
+// ── Holdout — analyze ─────────────────────────────────────────────────────────
+
+export interface HoldoutAnalyzeConfig {
+  parent_id: string;
+  pre_period_end: string;
+  post_period_start: string;
+  treated_units: string[];
+  spend_change?: number;
+  unit_column: string;
+}
+
+export async function analyzeHoldout(
+  experimentFile: File,
+  config: HoldoutAnalyzeConfig
+): Promise<Experiment> {
+  const form = new FormData();
+  form.append("experiment_file", experimentFile);
+  form.append("req", JSON.stringify(config));
+  const res = await fetch(`${BASE}/holdout/analyze`, {
+    method: "POST",
+    body: form,
+    credentials: "include",
+  });
+  if (!res.ok) throw new Error(await res.text());
+  const body = await res.json();
+  return body.experiment;
 }

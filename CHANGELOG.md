@@ -5,6 +5,57 @@ All notable changes to `causal-lift` will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] — 2026-05-31
+
+**The hosted product.**  Ships the playground as a real, deployable Stage-2
+SaaS app — magic-link auth, persistent experiments, the full geo / SKU
+holdout workflow in a polished UI, single-command deploy to Fly.io.
+
+This is the URL that goes in every customer conversation from now on.  The
+library remains the credibility wedge; this is what brand managers actually
+log into.
+
+### Added (playground/)
+- ``backend/db.py`` — SQLite persistence layer.  Tables for users,
+  one-time login tokens, sessions, and experiments.  Designed to live on a
+  Fly persistent volume; trivial migration to Postgres later.
+- ``backend/auth.py`` — Magic-link auth via Resend (or console-printed
+  links in dev).  No passwords.  ``require_user`` FastAPI dependency.
+- ``backend/main.py`` — fully replaced.  New endpoints:
+  ``POST /auth/request-link``, ``GET /auth/verify``, ``POST /auth/logout``,
+  ``GET /auth/me``, ``GET/PATCH/DELETE /experiments/...``,
+  ``POST /mmm/run`` (now persists), ``POST /holdout/design``,
+  ``POST /holdout/analyze``, ``GET /sample/holdout-baseline``.  Also
+  serves the built React bundle as static files.
+- ``frontend/src/pages/Login.tsx`` — email entry + "check your email" state.
+- ``frontend/src/pages/VerifyLink.tsx`` — magic-link landing.
+- ``frontend/src/pages/Dashboard.tsx`` — experiment list with empty
+  state, type-coloured badges, time-ago timestamps, delete.
+- ``frontend/src/pages/NewHoldout.tsx`` — wizard: name, unit type
+  (geo/asin/sku/store_id), baseline CSV upload, # treated, duration,
+  expected lift.
+- ``frontend/src/pages/ExperimentView.tsx`` — three views:
+    - **Holdout design**: stats grid + add-post-data panel.
+    - **Holdout result**: verdict badge + measured lift / CI / iROAS /
+      rationale.
+    - **MMM**: per-channel table.
+- ``frontend/src/api.ts`` — fully typed client.
+- ``frontend/src/App.tsx`` — simple router (5 routes, history API).
+- ``Dockerfile`` — multi-stage build, ~250 MB final image.
+- ``fly.toml`` — single 512 MB machine + 1 GB volume, ~$5/month at scale.
+- ``playground/README.md`` rewritten with end-to-end deploy instructions.
+
+### Architecture choices documented
+- SQLite over Postgres (single file, zero ops, sufficient for first ~500 users)
+- Magic-link over password (no DB attack surface, no password reset flow)
+- Resend over SMTP (single API call, 100/day free tier)
+- Single Fly machine over multi-region (cost; mid-market app, latency irrelevant)
+
+### Test count unchanged
+The playground app is intentionally untested in this release — every endpoint
+is a thin wrapper around library calls that are already covered by 89
+library-level tests.  Smoke testing is via the deploy + click-through workflow.
+
 ## [0.5.0] — 2026-05-30
 
 **Retail-media pivot.** Repositions ``causal-lift`` from a generic

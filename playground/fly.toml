@@ -1,0 +1,44 @@
+# Fly.io deployment for causal-lift hosted app.
+#
+# Deploy:
+#   1. fly auth login
+#   2. fly launch --copy-config --no-deploy   (or `fly apps create causal-lift`)
+#   3. fly volumes create cl_data --size 1 --region iad
+#   4. fly secrets set RESEND_API_KEY=re_xxx FROM_EMAIL=auth@your-domain.com \
+#                      APP_URL=https://causal-lift.fly.dev \
+#                      ALLOWED_ORIGINS=https://causal-lift.fly.dev
+#   5. fly deploy
+#
+# Cost: ~$5/month for shared-cpu-1x with 256 MB RAM + 1 GB volume.
+
+app = "causal-lift"
+primary_region = "iad"
+
+[build]
+  dockerfile = "../Dockerfile"
+  build-target = ""
+
+[env]
+  PORT = "8080"
+  COOKIE_SECURE = "true"
+
+[[mounts]]
+  source = "cl_data"
+  destination = "/app/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 50
+    hard_limit = 100
+
+[[vm]]
+  cpu_kind = "shared"
+  cpus = 1
+  memory_mb = 512

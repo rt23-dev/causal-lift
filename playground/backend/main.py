@@ -1,40 +1,51 @@
 """
-IncrementalIQ playground — FastAPI backend.
+causal-lift playground — FastAPI backend with auth + persistence.
 
-A thin web wrapper around the `causal-lift` library, deployed as a demo /
-lead-gen surface.  All analysis logic lives in `causal_lift`; this file only
-handles HTTP, validation, and CSV parsing.
+Stage 2 v1 — a real product:
+- Magic-link email auth (Resend in prod, console in dev)
+- SQLite persistence on a Fly.io volume (migrate to Postgres later)
+- Two workflow types: MMM analysis, geo/SKU holdout (design + analyze)
+- Saved experiments, share-by-link, dashboard
 
-Endpoints
----------
-POST /upload         — parse & validate CSVs, return structured JSON
-POST /analyze        — run causal incrementality analysis
-GET  /sample-data    — generate synthetic data (demo / testing)
-GET  /health         — liveness check
+All analysis logic lives in `causal_lift`.  This file only handles HTTP,
+auth, persistence, and CSV parsing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from functools import partial
 from io import StringIO
 from typing import Optional
 
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, EmailStr, Field
 
 import causal_lift as cl
 from causal_lift import __version__ as causal_lift_version
 from causal_lift.data import CSVValidationError, load_sales_csv, load_spend_csv
 
+from . import auth, db
+
+logging.basicConfig(level=logging.INFO)
+
 app = FastAPI(
-    title="IncrementalIQ Playground",
-    version="0.2.0",
-    description=f"Web demo wrapping causal-lift v{causal_lift_version}",
+    title="causal-lift playground",
+    version="0.3.0",
+    description=f"Hosted product wrapping causal-lift v{causal_lift_version}",
 )
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    db.init_schema()
+
 
 # ── CORS ──────────────────────────────────────────────────────────────────────
 _origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://localhost:3000")
@@ -43,48 +54,121 @@ ALLOWED_ORIGINS = [o.strip() for o in _origins.split(",") if o.strip()]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE", "PATCH"],
     allow_headers=["Content-Type"],
+    allow_credentials=True,
 )
 
 MAX_FILE_BYTES = 10 * 1024 * 1024  # 10 MB hard cap
+COOKIE_SECURE = os.getenv("COOKIE_SECURE", "true").lower() == "true"
+COOKIE_DOMAIN = os.getenv("COOKIE_DOMAIN") or None
 
 
-# ── Request models ────────────────────────────────────────────────────────────
-
-class SpendRow(BaseModel):
-    date: str
-    channel: str
-    spend: float
-
-    @field_validator("spend")
-    @classmethod
-    def spend_non_negative(cls, v: float) -> float:
-        if v < 0:
-            raise ValueError("spend must be non-negative")
-        return v
+# ── Health ────────────────────────────────────────────────────────────────────
 
 
-class SalesRow(BaseModel):
-    date: str
-    revenue: float
-    orders: Optional[int] = None
-
-    @field_validator("revenue")
-    @classmethod
-    def revenue_non_negative(cls, v: float) -> float:
-        if v < 0:
-            raise ValueError("revenue must be non-negative")
-        return v
+@app.get("/health")
+def health() -> dict:
+    return {"status": "ok", "version": "0.3.0", "causal_lift_version": causal_lift_version}
 
 
-class AnalyzeRequest(BaseModel):
-    spend_data: list[SpendRow] = Field(..., min_length=1, max_length=50_000)
-    sales_data: list[SalesRow] = Field(..., min_length=1, max_length=50_000)
-    contribution_margin: float = Field(default=0.30, ge=0.05, le=0.95)
+# ── Auth ──────────────────────────────────────────────────────────────────────
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
+class LoginRequest(BaseModel):
+    email: EmailStr
+
+
+@app.post("/auth/request-link")
+async def request_link(req: LoginRequest) -> dict:
+    """Send a magic link to the given email."""
+    token = db.issue_login_token(req.email)
+    await auth.send_magic_link(req.email, token)
+    return {"ok": True, "message": "Check your email for the sign-in link."}
+
+
+@app.get("/auth/verify")
+def verify_link(token: str, response: Response) -> dict:
+    """Validate a magic-link token, create or look up the user, set session cookie."""
+    email = db.consume_login_token(token)
+    if email is None:
+        raise HTTPException(400, "Login link is invalid or expired.")
+    user = db.get_or_create_user(email)
+    db.update_last_login(user["id"])
+    session = db.issue_session(user["id"])
+    response.set_cookie(
+        key=auth.SESSION_COOKIE,
+        value=session,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="lax",
+        max_age=db.SESSION_TTL_SECONDS,
+        domain=COOKIE_DOMAIN,
+    )
+    return {"ok": True, "user": {"email": user["email"]}}
+
+
+@app.post("/auth/logout")
+def logout(response: Response, user: dict = Depends(auth.require_user)) -> dict:
+    response.delete_cookie(auth.SESSION_COOKIE, domain=COOKIE_DOMAIN)
+    return {"ok": True}
+
+
+@app.get("/auth/me")
+def me(user: dict = Depends(auth.require_user)) -> dict:
+    return {"user": {"id": user["id"], "email": user["email"]}}
+
+
+# ── Experiments listing / detail ──────────────────────────────────────────────
+
+
+@app.get("/experiments")
+def list_experiments(user: dict = Depends(auth.require_user)) -> dict:
+    return {"experiments": db.list_experiments(user["id"])}
+
+
+@app.get("/experiments/{exp_id}")
+def get_experiment(exp_id: str, cl_session: Optional[str] = None) -> dict:
+    exp = db.get_experiment(exp_id)
+    if exp is None:
+        raise HTTPException(404, "Experiment not found")
+    # Public share-link access: ?cl_session is not required if is_public = 1
+    if exp["is_public"]:
+        return {"experiment": exp}
+    user = db.user_from_session(cl_session or "") if cl_session else None
+    if user is None or user["id"] != exp["user_id"]:
+        raise HTTPException(403, "Not authorised to view this experiment")
+    return {"experiment": exp}
+
+
+class PatchExperiment(BaseModel):
+    name: Optional[str] = None
+    is_public: Optional[bool] = None
+
+
+@app.patch("/experiments/{exp_id}")
+def patch_experiment(
+    exp_id: str,
+    patch: PatchExperiment,
+    user: dict = Depends(auth.require_user),
+) -> dict:
+    exp = db.get_experiment(exp_id)
+    if exp is None or exp["user_id"] != user["id"]:
+        raise HTTPException(404, "Experiment not found")
+    updated = db.update_experiment(exp_id, name=patch.name, is_public=patch.is_public)
+    return {"experiment": updated}
+
+
+@app.delete("/experiments/{exp_id}")
+def delete_experiment(exp_id: str, user: dict = Depends(auth.require_user)) -> dict:
+    ok = db.delete_experiment(exp_id, user["id"])
+    if not ok:
+        raise HTTPException(404, "Experiment not found")
+    return {"ok": True}
+
+
+# ── MMM workflow (existing) ───────────────────────────────────────────────────
+
 
 async def _read_csv_upload(file: UploadFile, name: str) -> str:
     content = await file.read()
@@ -96,103 +180,226 @@ async def _read_csv_upload(file: UploadFile, name: str) -> str:
     try:
         return content.decode("utf-8")
     except UnicodeDecodeError:
-        raise HTTPException(400, f"{name} must be UTF-8 encoded text (CSV).")
+        raise HTTPException(400, f"{name} must be UTF-8 encoded text (CSV).") from None
 
 
-# ── /upload ───────────────────────────────────────────────────────────────────
-
-@app.post("/upload")
-async def upload_files(
+@app.post("/mmm/run")
+async def mmm_run(
     spend_file: UploadFile = File(...),
     sales_file: UploadFile = File(...),
+    contribution_margin: float = 0.30,
+    name: str = "Untitled MMM analysis",
+    user: dict = Depends(auth.require_user),
 ) -> dict:
+    """Parse two CSVs, run causal-lift MMM analysis, save the result."""
     spend_text, sales_text = await asyncio.gather(
         _read_csv_upload(spend_file, "spend_file"),
         _read_csv_upload(sales_file, "sales_file"),
     )
-
     try:
         spend_df = load_spend_csv(StringIO(spend_text))
         sales_df = load_sales_csv(StringIO(sales_text))
     except CSVValidationError as exc:
-        raise HTTPException(400, str(exc))
-
-    overlap_start = max(spend_df["date"].min(), sales_df["date"].min())
-    overlap_end = min(spend_df["date"].max(), sales_df["date"].max())
-    overlap_days = max(0, (overlap_end - overlap_start).days + 1)
-
-    if overlap_days < 14:
-        raise HTTPException(
-            400,
-            f"Only {overlap_days} days of overlapping dates between spend and sales files. "
-            "At least 14 days of overlap are required.",
-        )
-
-    return {
-        "spend_data": spend_df.assign(date=spend_df["date"].dt.strftime("%Y-%m-%d")).to_dict(orient="records"),
-        "sales_data": sales_df.assign(date=sales_df["date"].dt.strftime("%Y-%m-%d")).to_dict(orient="records"),
-        "summary": {
-            "channels": sorted(spend_df["channel"].unique().tolist()),
-            "date_range": {
-                "start": overlap_start.strftime("%Y-%m-%d"),
-                "end": overlap_end.strftime("%Y-%m-%d"),
-            },
-            "days": overlap_days,
-        },
-    }
-
-
-# ── /analyze ──────────────────────────────────────────────────────────────────
-
-def _run_blocking(spend_df: pd.DataFrame, sales_df: pd.DataFrame, margin: float):
-    return cl.analyze(spend_df, sales_df, contribution_margin=margin)
-
-
-@app.post("/analyze")
-async def analyze(req: AnalyzeRequest) -> dict:
-    try:
-        spend_df = pd.DataFrame([r.model_dump() for r in req.spend_data])
-        sales_df = pd.DataFrame([r.model_dump() for r in req.sales_data])
-        spend_df["date"] = pd.to_datetime(spend_df["date"])
-        sales_df["date"] = pd.to_datetime(sales_df["date"])
-    except Exception as exc:
-        raise HTTPException(400, f"Could not reconstruct DataFrames: {exc}")
+        raise HTTPException(400, str(exc)) from exc
 
     loop = asyncio.get_event_loop()
     try:
         result = await loop.run_in_executor(
             None,
-            partial(_run_blocking, spend_df, sales_df, req.contribution_margin),
+            partial(cl.analyze, spend_df, sales_df, contribution_margin),
         )
     except Exception as exc:
-        raise HTTPException(500, f"Analysis failed: {exc}")
+        raise HTTPException(500, f"Analysis failed: {exc}") from exc
 
-    return result.to_dict()
+    payload = {"contribution_margin": contribution_margin, "result": result.to_dict()}
+    exp = db.save_experiment(
+        user_id=user["id"], name=name, type_="mmm", state="completed", payload=payload,
+    )
+    return {"experiment": exp}
 
 
-# ── /sample-data ──────────────────────────────────────────────────────────────
+# ── Holdout workflow (NEW) ────────────────────────────────────────────────────
 
-@app.get("/sample-data")
-def sample_data() -> dict:
-    data = cl.generate_synthetic_data(n_days=90, seed=42)
-    spend = data.spend_df.assign(date=data.spend_df["date"].dt.strftime("%Y-%m-%d"))
-    sales = data.sales_df.assign(date=data.sales_df["date"].dt.strftime("%Y-%m-%d"))
-    return {
-        "spend_data": spend.to_dict(orient="records"),
-        "sales_data": sales.to_dict(orient="records"),
-        "summary": {
-            "channels": sorted(spend["channel"].unique().tolist()),
-            "date_range": {
-                "start": str(sales["date"].iloc[0]),
-                "end": str(sales["date"].iloc[-1]),
-            },
-            "days": len(sales),
-        },
-        "_ground_truth": data.ground_truth,
-        "_sample_note": data.note,
+
+class DesignHoldoutRequest(BaseModel):
+    name: str = "Untitled holdout"
+    n_treated: int = Field(default=3, ge=1, le=20)
+    duration_weeks: int = Field(default=4, ge=1, le=52)
+    expected_lift_pct: float = Field(default=0.05, ge=0.0, le=1.0)
+    significance_level: float = Field(default=0.05, gt=0.0, lt=0.5)
+    unit_column: str = Field(
+        default="geo",
+        description="The categorical unit being randomised: 'geo', 'asin', 'sku', 'store_id', etc.",
+    )
+    treated_units: Optional[list[str]] = None  # explicit override
+
+
+@app.post("/holdout/design")
+async def holdout_design(
+    baseline_file: UploadFile = File(...),
+    req: str = "{}",
+    user: dict = Depends(auth.require_user),
+) -> dict:
+    """Step 1: pre-experiment design. Returns suggested treated units + power analysis."""
+    import json
+    try:
+        body = DesignHoldoutRequest.model_validate(json.loads(req))
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid request body: {exc}") from exc
+
+    text = await _read_csv_upload(baseline_file, "baseline_file")
+    try:
+        df = pd.read_csv(StringIO(text))
+    except Exception as exc:
+        raise HTTPException(400, f"Baseline CSV unparseable: {exc}") from exc
+
+    required = {"date", body.unit_column, "revenue"}
+    missing = required - set(df.columns.str.lower())
+    if missing:
+        raise HTTPException(
+            400,
+            f"Baseline CSV missing columns: {sorted(missing)}. "
+            f"Required: {sorted(required)}.",
+        )
+    # Normalise column casing
+    df.columns = df.columns.str.lower()
+
+    loop = asyncio.get_event_loop()
+    try:
+        design = await loop.run_in_executor(
+            None,
+            partial(
+                cl.design_geo_holdout,
+                df,
+                n_treated=body.n_treated,
+                duration_weeks=body.duration_weeks,
+                expected_lift_pct=body.expected_lift_pct,
+                significance_level=body.significance_level,
+                treated_geos=body.treated_units,
+                geo_column=body.unit_column,
+            ),
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Design failed: {exc}") from exc
+
+    payload = {
+        "config": body.model_dump(),
+        "design": design.to_dict(),
+        "baseline_rows": len(df),
     }
+    exp = db.save_experiment(
+        user_id=user["id"], name=body.name, type_="holdout_design",
+        state="designed", payload=payload,
+    )
+    return {"experiment": exp}
 
 
-@app.get("/health")
-def health() -> dict:
-    return {"status": "ok", "version": "0.2.0", "causal_lift_version": causal_lift_version}
+class AnalyzeHoldoutRequest(BaseModel):
+    parent_id: str
+    pre_period_end: str
+    post_period_start: str
+    treated_units: list[str]
+    spend_change: Optional[float] = None
+    unit_column: str = "geo"
+
+
+@app.post("/holdout/analyze")
+async def holdout_analyze(
+    experiment_file: UploadFile = File(...),
+    req: str = "{}",
+    user: dict = Depends(auth.require_user),
+) -> dict:
+    """Step 3: post-experiment analysis. Uploads pre+post data, returns verdict."""
+    import json
+    try:
+        body = AnalyzeHoldoutRequest.model_validate(json.loads(req))
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid request body: {exc}") from exc
+
+    parent = db.get_experiment(body.parent_id)
+    if parent is None or parent["user_id"] != user["id"]:
+        raise HTTPException(404, "Parent experiment not found")
+
+    text = await _read_csv_upload(experiment_file, "experiment_file")
+    try:
+        df = pd.read_csv(StringIO(text))
+    except Exception as exc:
+        raise HTTPException(400, f"Experiment CSV unparseable: {exc}") from exc
+    df.columns = df.columns.str.lower()
+
+    loop = asyncio.get_event_loop()
+    try:
+        result = await loop.run_in_executor(
+            None,
+            partial(
+                cl.analyze_geo_holdout,
+                df,
+                treated_geos=body.treated_units,
+                pre_period_end=body.pre_period_end,
+                post_period_start=body.post_period_start,
+                spend_change=body.spend_change,
+                geo_column=body.unit_column,
+            ),
+        )
+    except Exception as exc:
+        raise HTTPException(500, f"Analysis failed: {exc}") from exc
+
+    payload = {
+        "config": body.model_dump(),
+        "result": result.to_dict(),
+        "experiment_rows": len(df),
+    }
+    exp = db.save_experiment(
+        user_id=user["id"], name=parent["name"] + " — result",
+        type_="holdout_result", state="completed", payload=payload,
+        parent_id=parent["id"],
+    )
+    return {"experiment": exp}
+
+
+# ── Sample data (used to populate the UI on first run) ────────────────────────
+
+
+# ── Serve the built React app from /  ────────────────────────────────────────
+# Static files only mount when the built bundle exists (production / docker).
+# In dev, the Vite dev server runs on a different port.
+
+_FRONTEND_DIST = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+_FRONTEND_DIST = os.path.normpath(_FRONTEND_DIST)
+if os.path.isdir(_FRONTEND_DIST):
+    app.mount(
+        "/assets",
+        StaticFiles(directory=os.path.join(_FRONTEND_DIST, "assets")),
+        name="assets",
+    )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str) -> FileResponse:
+        # Any path the API didn't match falls through to index.html so the
+        # React router can handle client-side navigation.
+        if full_path.startswith(("auth/", "experiments", "mmm/", "holdout/", "sample/", "health")):
+            raise HTTPException(404, "Not found")
+        return FileResponse(os.path.join(_FRONTEND_DIST, "index.html"))
+
+
+@app.get("/sample/holdout-baseline")
+def sample_holdout_baseline() -> dict:
+    """Synthetic baseline data for the "Try with sample data" flow."""
+    import numpy as np
+    rng = np.random.default_rng(11)
+    n_weeks = 26
+    dates = pd.date_range("2025-01-06", periods=n_weeks, freq="W-MON")
+    trend = 220_000 + np.arange(n_weeks) * 1_800 + rng.normal(0, 6_000, n_weeks)
+    dmas = ["NYC", "LAX", "CHI", "DFW", "PHX", "ATL", "SEA", "MIA", "BOS", "DEN"]
+    rows = []
+    for dma in dmas:
+        size = rng.uniform(0.5, 1.6)
+        noise = rng.normal(0, 8_000, n_weeks)
+        rev = (trend * size + noise).clip(30_000, None)
+        for i, d in enumerate(dates):
+            rows.append({
+                "date": d.strftime("%Y-%m-%d"),
+                "geo": dma,
+                "revenue": round(float(rev[i]), 2),
+            })
+    return {"rows": rows, "unit_column": "geo"}
