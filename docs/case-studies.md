@@ -192,7 +192,7 @@ The honest framing: TV is rarely a profit machine in a 12-week window. It's a br
 **The fit.** This is the library's design centre. The full workflow:
 
 ```bash
-pip install causal-lift
+pip install causal-lift-geo
 causal-lift analyze spend.csv sales.csv --margin 0.30
 ```
 

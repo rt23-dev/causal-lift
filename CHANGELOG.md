@@ -5,6 +5,44 @@ All notable changes to `causal-lift` will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] — 2026-12-27
+
+First release on PyPI, published as ``causal-lift-geo``.
+
+### Added
+- ``placebo_test`` and ``PlaceboResult`` — run fake holdouts on revenue where
+  nothing was changed, and report how often the analysis finds a significant
+  result anyway.
+- ``examples/placebo_check.py`` — the same check on simulated data or your own
+  CSV.
+- ``analyze_geo_holdout`` takes ``no_effect_margin`` (default 0.01).
+
+### Changed
+- ``analyze_geo_holdout`` has a new significance test.  A result must now pass
+  two t-tests, one on growth across geos and one on variation across periods.
+  Confidence intervals are wider than before, and some results that used to be
+  significant no longer are.  At least 3 geos are needed for a verdict.
+- ``design_geo_holdout`` computes power and minimum detectable effect from the
+  same standard errors, so minimum detectable effects are larger than before.
+- Removed the ``n_bootstrap`` argument of ``analyze_geo_holdout``, which no
+  longer resamples.
+- The distribution name is now ``causal-lift-geo``
+  (``pip install causal-lift-geo``).  The import name ``causal_lift`` and the
+  ``causal-lift`` command are unchanged.
+
+### Fixed
+- False positives in ``analyze_geo_holdout``.  The old bootstrap resampled only
+  the test weeks and ignored baseline noise and drift between geos.  In
+  simulated markets with no lift it reported a significant result in roughly
+  half to three quarters of tests; the new test does so in 1-7%, against a
+  target of 5%.
+- Geos with no baseline revenue, such as a SKU launched during the test, are
+  excluded.  Their revenue used to count as growth.
+- ``analyze_geo_holdout`` returns ``NO_EFFECT`` only when the whole confidence
+  interval lies within ``no_effect_margin`` of zero.  A small estimate with a
+  wide interval is now ``INCONCLUSIVE``.
+- Very small p-values are printed as ``<0.001`` instead of ``0.000``.
+
 ## [0.6.0] — 2026-05-31
 
 **The hosted product.**  Ships the playground as a real, deployable Stage-2

@@ -55,12 +55,12 @@ At 10 brands on the $5K/month embedded tier = $600K ARR. At 40 brands = $2.4M AR
 ## What's shipped (v0.5.0, today)
 
 - ✅ `design_geo_holdout` — pre-experiment design with statistical power calc, works at SKU, geo, store, or any categorical unit
-- ✅ `analyze_geo_holdout` — post-experiment DiD with bootstrap CI, four-state verdict, implied iROAS
+- ✅ `analyze_geo_holdout` — post-experiment DiD with a 95% CI, four-state verdict, implied iROAS
 - ✅ `loaders.load_amazon_ads_csv` — Sponsored Products / Sponsored Brands / Sponsored Display, ASIN-level or aggregated
 - ✅ `loaders.load_amazon_sales_csv` — Business Reports → Detail Page Sales by ASIN
 - ✅ `loaders.load_walmart_ads_csv` — Walmart Connect Ad Center exports
 - ✅ Plus all v0.4 capability: `RegressionMMM`, `GeoMMM`, safety gates, `recommend_reallocation`
-- ✅ End-to-end SKU holdout demo recovering known 8% lift exactly at p < 0.001
+- ✅ End-to-end SKU holdout demo measuring a known 8% drop as 9.0% (95% CI 3.2% to 14.5%)
 - ✅ 89 tests, ruff clean, CI green on Python 3.9–3.12
 
 ## What's still to build

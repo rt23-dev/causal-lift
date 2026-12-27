@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "causal-lift"
-version = "0.6.0"
+name = "causal-lift-geo"
+version = "0.7.0"
 description = "Lightweight, transparent marketing mix models for DTC brands."
 readme = "README.md"
 requires-python = ">=3.9"

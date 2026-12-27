@@ -3,8 +3,8 @@
 > **Incrementality measurement for retail media — and any other channel where geo or SKU holdouts are the only credible answer.**
 > Open-source Python library. MIT licensed. Pre- and post-experiment workflow in one tool.
 
-[![PyPI](https://img.shields.io/pypi/v/causal-lift.svg)](https://pypi.org/project/causal-lift/)
-[![Python](https://img.shields.io/pypi/pyversions/causal-lift.svg)](https://pypi.org/project/causal-lift/)
+[![PyPI](https://img.shields.io/pypi/v/causal-lift-geo.svg)](https://pypi.org/project/causal-lift-geo/)
+[![Python](https://img.shields.io/pypi/pyversions/causal-lift-geo.svg)](https://pypi.org/project/causal-lift-geo/)
 [![CI](https://github.com/rt23-dev/causal-lift/actions/workflows/test.yml/badge.svg)](https://github.com/rt23-dev/causal-lift/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -28,7 +28,7 @@ It works equally well for:
 ## Install
 
 ```bash
-pip install causal-lift
+pip install causal-lift-geo
 ```
 
 ## 60-second example: SKU-level Amazon Ads holdout
@@ -49,7 +49,7 @@ design = cl.design_geo_holdout(
     expected_lift_pct=0.08,  # we expect ~8% revenue change from pausing ads
 )
 print(design.summary())
-# → Selected 3 ASINs to pause for 4 weeks. MDE = 2.1% at 80% power.
+# → Selected 3 ASINs to pause for 4 weeks. MDE = 5.5% at 80% power.
 
 # STEP 2 — pause Sponsored Products on the treated ASINs for 4 weeks
 
@@ -70,8 +70,8 @@ Sample output:
 ```
 Verdict:             NEGATIVE_LIFT
 Measured lift:       -9.0%
-95% CI:              [-10.5%, -7.5%]
-p-value:             0.000
+95% CI:              [-14.5%, -3.2%]
+p-value:             0.007
 
 Treated ASINs:       B0C2PROTEIN-CHC, B0C1PROTEIN-VAN, B0E2BCAA-BBRY
 Spend change:        $-120,000
@@ -89,7 +89,8 @@ The same workflow drives TV/OOH/podcast holdouts — pass `geo_column="dma"` ins
 | Module | What it does |
 |---|---|
 | `cl.design_geo_holdout` | Pre-experiment: pick treated/control units, compute statistical power, report minimum detectable effect at 80% power |
-| `cl.analyze_geo_holdout` | Post-experiment: diff-in-diff with stationary block bootstrap CI, verdict (`LIFT_DETECTED` / `NEGATIVE_LIFT` / `NO_EFFECT` / `INCONCLUSIVE`), implied iROAS |
+| `cl.analyze_geo_holdout` | Post-experiment: diff-in-diff that must pass two t-tests (across geos and across periods), verdict (`LIFT_DETECTED` / `NEGATIVE_LIFT` / `NO_EFFECT` / `INCONCLUSIVE`), implied iROAS |
+| `cl.placebo_test` | Fake holdouts on revenue where nothing changed: how often the analysis reports a significant result anyway |
 | `cl.RegressionMMM` | Multi-channel MMM with auto-tuned adstock, HAC standard errors, four safety gates that refuse confident-wrong recommendations |
 | `cl.GeoMMM` | Multi-geo aggregation when you have regional disaggregation |
 | `cl.recommend_reallocation` | Budget shift recommender with conservation accounting |

@@ -27,23 +27,27 @@ log-revenue between candidate DMAs, weighted by the revenue magnitude
 match.  This is a lightweight alternative to full synthetic control —
 fast, robust, and good enough for most practical experiments.
 
-**Power calculation.**  Standard diff-in-diff power formula applied to
-the pooled treated-vs-control revenue series, using historical baseline
-variance.  Reports both:
+**Power calculation.**  Applies the post-experiment standard errors to
+past windows of the baseline, so the power matches the test that will
+actually be run.  Reports both:
 
 - ``power_at_expected_lift`` — probability the test rejects the null
   given the expected effect.
 - ``minimum_detectable_effect`` — smallest lift the test can reliably
   detect at 80 % power.
 
-**Post-experiment analysis.**  Computes the per-period diff-in-diff:
+**Post-experiment analysis.**  The lift is the pre-to-post growth of the
+treated geos relative to the control geos.  Its uncertainty is measured
+two ways, and a result is significant only if both agree:
 
-  ``lift_t = (revenue_treated_t / pre_period_treated_mean) -
-             (revenue_control_t / pre_period_control_mean)``
+- *Across geos.*  Each geo is reduced to one growth number, and the spread
+  of growth between geos sets the standard error.  Collapsing time this way
+  keeps the test valid when a geo's revenue drifts for weeks at a time.
+- *Across periods.*  The week-to-week variation of the treated/control ratio
+  sets the standard error.  This catches noise shared by the treated geos.
 
-then aggregates across the post period with a stationary block
-bootstrap for the confidence interval (robust to autocorrelation in
-the daily / weekly series).
+Neither can detect a one-off shock that hits all treated geos, and no
+controls, during the test.
 """
 
 from __future__ import annotations
@@ -166,6 +170,8 @@ def design_geo_holdout(
     Returns
     -------
     GeoHoldoutDesign
+        Power assumes the test period behaves like the baseline.  If geos trend
+        apart steadily, real power is lower than reported.
     """
     warnings: list[str] = []
     df = baseline.copy()
@@ -209,22 +215,23 @@ def design_geo_holdout(
     )
     baseline_variance = float(ratio_series.var()) if len(ratio_series) > 1 else 0.0
 
-    # Power calc: standard z-test on the diff-in-diff at alpha level
-    if baseline_variance <= 0:
+    # Power calc: the standard errors analyze_geo_holdout would use, averaged
+    # over past windows of the planned length.
+    checks = _baseline_standard_errors(wide, list(treated_geos), duration_weeks)
+    if baseline_variance <= 0 or not checks:
         power = 0.0
         mde = float("inf")
         warnings.append(
-            "Baseline variance is zero — power calculation degenerate. "
-            "Check that the baseline has enough periods of real variation."
+            "Power could not be calculated. Check that the baseline has real "
+            "variation, at least 3 geos, and more periods than the planned test."
         )
     else:
-        se = np.sqrt(baseline_variance / max(duration_weeks, 1))
-        z_alpha = stats.norm.ppf(1 - significance_level / 2)
-        z_lift = expected_lift_pct / se - z_alpha
-        power = float(stats.norm.cdf(z_lift))
-        # Minimum detectable effect at 80% power
-        z_power = stats.norm.ppf(0.8)
-        mde = float(se * (z_alpha + z_power))
+        power, mde = 1.0, 0.0
+        for se, dof in checks:
+            t_alpha = stats.t.ppf(1 - significance_level / 2, dof)
+            shift = abs(np.log1p(expected_lift_pct)) / se
+            power = min(power, float(stats.nct.sf(t_alpha, dof, shift)))
+            mde = max(mde, float(np.expm1(se * (t_alpha + stats.t.ppf(0.8, dof)))))
 
     if power < 0.5:
         warnings.append(
@@ -319,6 +326,82 @@ def _similarity_score(
 # ── Post-experiment analysis ──────────────────────────────────────────────────
 
 
+def _lift_standard_errors(
+    pre: pd.DataFrame, post: pd.DataFrame, treated: list[str]
+) -> list[tuple[float, int]]:
+    """
+    Standard error of log(1 + lift) measured across geos and across periods.
+
+    ``pre`` and ``post`` are period x geo revenue.  Returns ``(standard error,
+    degrees of freedom)`` pairs, or an empty list when there is too little data
+    for either measurement.
+    """
+    is_treated = pre.columns.isin(treated)
+
+    # Across geos: the lift is a ratio of revenue-weighted mean growth rates.
+    baseline = pre.mean().to_numpy(dtype=float)
+    after = post.mean().to_numpy(dtype=float)
+    squares, denominator, scale, n_geos = 0.0, 0.0, 0.0, 0
+    for group in (is_treated, ~is_treated):
+        base, end = baseline[group & (baseline > 0)], after[group & (baseline > 0)]
+        if len(base) == 0 or end.sum() <= 0:
+            return []
+        weights = base / base.sum()
+        growth = end / base
+        residuals = growth / (weights @ growth) - 1
+        squares += float(residuals @ residuals)
+        # Expected sum of squares around a weighted mean, per unit of variance.
+        denominator += len(base) * (1 + weights @ weights) - 2
+        scale += weights @ weights
+        n_geos += len(base)
+
+    # Across periods: variation of the treated/control ratio within each period.
+    ratios = []
+    for wide in (pre, post):
+        control = wide.loc[:, ~is_treated].sum(axis=1).to_numpy(dtype=float)
+        ratio = wide.loc[:, is_treated].sum(axis=1).to_numpy(dtype=float)[control > 0]
+        ratio = ratio / control[control > 0]
+        if len(ratio) < 2 or ratio.mean() <= 0:
+            return []
+        ratios.append(ratio / ratio.mean() - 1)
+    n_pre, n_post = len(ratios[0]), len(ratios[1])
+
+    if n_geos < 3:
+        return []
+    time_variance = sum(float(r @ r) for r in ratios) / (n_pre + n_post - 2)
+    return [
+        (float(np.sqrt(squares / denominator * scale)), n_geos - 2),
+        (float(np.sqrt(time_variance * (1 / n_pre + 1 / n_post))), n_pre + n_post - 2),
+    ]
+
+
+def _baseline_standard_errors(
+    wide: pd.DataFrame, treated: list[str], duration_weeks: int
+) -> list[tuple[float, int]]:
+    """Typical :func:`_lift_standard_errors` over past windows of the baseline."""
+    if len(wide) < 2:
+        return []
+    days = float(np.median(np.diff(wide.index.values) / np.timedelta64(1, "D")))
+    length = max(2, round(duration_weeks * 7 / days))
+    windows = []
+    for start in range(max(2, len(wide) // 2), len(wide) - length + 1):
+        checks = _lift_standard_errors(
+            wide.iloc[:start], wide.iloc[start : start + length], treated
+        )
+        if checks and all(se > 0 for se, _ in checks):
+            windows.append(checks)
+    if not windows:
+        return []
+    return [
+        (float(np.sqrt(np.mean([w[i][0] ** 2 for w in windows]))), windows[-1][i][1])
+        for i in range(2)
+    ]
+
+
+def _format_p(p_value: float) -> str:
+    return "<0.001" if p_value < 0.001 else f"{p_value:.3f}"
+
+
 @dataclass
 class GeoHoldoutResult:
     """Output of :func:`analyze_geo_holdout`."""
@@ -326,7 +409,7 @@ class GeoHoldoutResult:
     measured_lift_pct: float                  # observed lift in treated vs control
     confidence_interval: list[float]          # 95% CI on the lift
     is_significant: bool
-    verdict: str                              # "LIFT_DETECTED" | "INCONCLUSIVE" | "NO_EFFECT"
+    verdict: str                              # LIFT_DETECTED | NEGATIVE_LIFT | NO_EFFECT | INCONCLUSIVE
     p_value: float
     implied_iroas: float | None            # if spend_change is provided
     spend_change: float | None
@@ -366,7 +449,7 @@ class GeoHoldoutResult:
             f"Verdict:             {self.verdict}",
             f"Measured lift:       {self.measured_lift_pct:+.1%}",
             f"95% CI:              [{ci_lo:+.1%}, {ci_hi:+.1%}]",
-            f"p-value:             {self.p_value:.3f}",
+            f"p-value:             {_format_p(self.p_value)}",
             "",
             f"Treated DMAs:        {', '.join(self.treated_geos)}",
             f"Control DMAs:        {len(self.control_geos)} geos",
@@ -396,14 +479,16 @@ def analyze_geo_holdout(
     date_column: str = "date",
     revenue_column: str = "revenue",
     significance_level: float = 0.05,
-    n_bootstrap: int = 1000,
+    no_effect_margin: float = 0.01,
 ) -> GeoHoldoutResult:
     """
     Analyse a completed geo holdout experiment.
 
     Computes the diff-in-diff between treated and control DMAs across the
-    pre and post periods.  Uses a stationary block bootstrap for the CI to
-    handle autocorrelation in the weekly revenue series.
+    pre and post periods.  The p-value and CI are the more cautious of two
+    t-tests, one across geos and one across periods (see the module docstring).
+    Needs at least 3 geos and 2 periods on each side; with less, the lift is
+    still estimated but the verdict is INCONCLUSIVE.
 
     Parameters
     ----------
@@ -421,8 +506,9 @@ def analyze_geo_holdout(
         provided, the result includes ``implied_iroas``.
     significance_level : float, default 0.05
         alpha for the verdict.
-    n_bootstrap : int, default 1000
-        Bootstrap replicates for the CI.
+    no_effect_margin : float, default 0.01
+        NO_EFFECT is reported only when the whole CI lies within this distance
+        of zero.  A wide CI around a small estimate is INCONCLUSIVE.
 
     Returns
     -------
@@ -444,6 +530,14 @@ def analyze_geo_holdout(
     if not control_geos:
         raise ValueError("No control geos. At least one non-treated geo is required.")
 
+    # A geo with no baseline revenue (e.g. a SKU launched mid-test) has no growth
+    # rate, and counting its revenue would look like growth in its group.
+    baseline = df[df[date_column] <= pre_end].groupby(geo_column)[revenue_column].sum()
+    excluded = [g for g in all_geos if baseline.get(g, 0) <= 0]
+    df = df[~df[geo_column].isin(excluded)]
+    treated_geos = [g for g in treated_geos if g not in excluded]
+    control_geos = [g for g in control_geos if g not in excluded]
+
     pre_mask = df[date_column] <= pre_end
     post_mask = df[date_column] >= post_start
     treated_mask = df[geo_column].isin(treated_geos)
@@ -461,7 +555,7 @@ def analyze_geo_holdout(
     # Counterfactual: what would treated have looked like if it grew like control?
     counterfactual = pre_treated * control_ratio if not np.isnan(control_ratio) else np.nan
 
-    # Per-period series for bootstrap CI
+    # Period x geo revenue for the standard errors
     pivot = df.pivot_table(
         index=date_column,
         columns=geo_column,
@@ -471,35 +565,18 @@ def analyze_geo_holdout(
     pre_pivot = pivot.loc[pivot.index <= pre_end]
     post_pivot = pivot.loc[pivot.index >= post_start]
 
-    rng = np.random.default_rng(0)
-    boot_lifts: list[float] = []
     n_post = len(post_pivot)
-    if n_post >= 2:
-        avg_block = max(2, int(n_post ** (1 / 3)))
-        p_restart = 1.0 / avg_block
-        for _ in range(n_bootstrap):
-            # Resample post-period rows with stationary block bootstrap
-            idx = np.empty(n_post, dtype=np.int64)
-            i = int(rng.integers(0, n_post))
-            for t in range(n_post):
-                idx[t] = i
-                if rng.random() < p_restart:
-                    i = int(rng.integers(0, n_post))
-                else:
-                    i = (i + 1) % n_post
-            post_b = post_pivot.iloc[idx]
-            pt_b = post_b[treated_geos].sum().sum()
-            pc_b = post_b[control_geos].sum().sum()
-            tr_b = pt_b / pre_treated if pre_treated > 0 else np.nan
-            cr_b = pc_b / pre_control if pre_control > 0 else np.nan
-            if not (np.isnan(tr_b) or np.isnan(cr_b)) and cr_b > 0:
-                boot_lifts.append(tr_b / cr_b - 1)
-
-    if len(boot_lifts) >= 20:
-        lo, hi = float(np.percentile(boot_lifts, 2.5)), float(np.percentile(boot_lifts, 97.5))
-        # Two-sided p-value: fraction of bootstrap distribution on the wrong side of 0
-        boot_arr = np.array(boot_lifts)
-        p_value = 2.0 * min(float(np.mean(boot_arr <= 0)), float(np.mean(boot_arr >= 0)))
+    checks = _lift_standard_errors(pre_pivot, post_pivot, list(treated_geos))
+    if checks:
+        # A result must pass both checks: largest p-value, widest interval.
+        log_lift = float(np.log1p(lift))
+        p_value = max(
+            float(2 * stats.t.sf(abs(log_lift) / se, dof)) if se > 0 else float(log_lift == 0)
+            for se, dof in checks
+        )
+        half_width = max(se * float(stats.t.ppf(0.975, dof)) for se, dof in checks)
+        lo = float(np.expm1(log_lift - half_width))
+        hi = float(np.expm1(log_lift + half_width))
     else:
         lo, hi = float("nan"), float("nan")
         p_value = float("nan")
@@ -509,7 +586,7 @@ def analyze_geo_holdout(
         verdict = "LIFT_DETECTED"
     elif is_significant and lift < 0:
         verdict = "NEGATIVE_LIFT"
-    elif not np.isnan(lift) and abs(lift) < 0.005:
+    elif -no_effect_margin <= lo and hi <= no_effect_margin:
         verdict = "NO_EFFECT"
     else:
         verdict = "INCONCLUSIVE"
@@ -521,14 +598,24 @@ def analyze_geo_holdout(
         if not np.isnan(incremental_rev):
             implied_iroas = float(incremental_rev / spend_change)
 
+    if checks:
+        evidence = (
+            f"{'statistically significant' if is_significant else 'not statistically significant'} "
+            f"at alpha={significance_level:.0%} "
+            f"(p={_format_p(p_value)}, 95% CI [{lo:+.1%}, {hi:+.1%}])."
+        )
+    else:
+        evidence = (
+            "not testable: at least 3 geos and 2 periods before and after the "
+            "start, all with revenue, are needed to measure uncertainty."
+        )
     rationale = (
         f"Compared post-period revenue ratio in {len(treated_geos)} treated DMAs "
         f"({treated_ratio:.2f}) to {len(control_geos)} control DMAs ({control_ratio:.2f}). "
-        f"The {lift:+.1%} relative lift is "
-        f"{'statistically significant' if is_significant else 'not statistically significant'} "
-        f"at alpha={significance_level:.0%} "
-        f"(p={p_value:.3f}, bootstrap 95% CI [{lo:+.1%}, {hi:+.1%}])."
+        f"The {lift:+.1%} relative lift is {evidence}"
     )
+    if excluded:
+        rationale += f" Excluded, no baseline revenue: {', '.join(map(str, excluded))}."
 
     return GeoHoldoutResult(
         measured_lift_pct=float(lift) if not np.isnan(lift) else 0.0,

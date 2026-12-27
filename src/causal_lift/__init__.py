@@ -28,6 +28,7 @@ from causal_lift.optimiser import (
     ReallocationPlan,
     recommend_reallocation,
 )
+from causal_lift.placebo import PlaceboResult, placebo_test
 from causal_lift.synthetic import generate_synthetic_data
 
 __all__ = [
@@ -51,6 +52,8 @@ __all__ = [
     "analyze_geo_holdout",
     "GeoHoldoutDesign",
     "GeoHoldoutResult",
+    "placebo_test",
+    "PlaceboResult",
     # Data loading
     "load_spend_csv",
     "load_sales_csv",

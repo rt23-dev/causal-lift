@@ -112,6 +112,9 @@ def test_design_to_dict_serialisable():
 
 # ── analyze_geo_holdout ───────────────────────────────────────────────────────
 
+# The 20 baseline weeks end on 2025-05-19; the lifted weeks start a week later.
+PRE_END, POST_START = "2025-05-19", "2025-05-26"
+
 
 def _make_experiment_data(
     treated_lift_pct: float = 0.10, seed: int = 1
@@ -150,7 +153,7 @@ def test_analyze_returns_result_object():
     data, treated, _ = _make_experiment_data()
     result = analyze_geo_holdout(
         data, treated_geos=treated,
-        pre_period_end="2025-05-05", post_period_start="2025-05-12",
+        pre_period_end=PRE_END, post_period_start=POST_START,
     )
     assert isinstance(result, GeoHoldoutResult)
 
@@ -159,10 +162,9 @@ def test_analyze_detects_real_lift():
     data, treated, _ = _make_experiment_data(treated_lift_pct=0.15, seed=42)
     result = analyze_geo_holdout(
         data, treated_geos=treated,
-        pre_period_end="2025-05-05", post_period_start="2025-05-12",
+        pre_period_end=PRE_END, post_period_start=POST_START,
     )
-    # Should measure a positive lift roughly in the ballpark
-    assert result.measured_lift_pct > 0.05
+    assert result.measured_lift_pct == pytest.approx(0.15, abs=0.04)
 
 
 def test_analyze_no_lift_majority_of_seeds_not_significant():
@@ -175,7 +177,7 @@ def test_analyze_no_lift_majority_of_seeds_not_significant():
         data, treated, _ = _make_experiment_data(treated_lift_pct=0.0, seed=seed)
         result = analyze_geo_holdout(
             data, treated_geos=treated,
-            pre_period_end="2025-05-05", post_period_start="2025-05-12",
+            pre_period_end=PRE_END, post_period_start=POST_START,
         )
         if result.verdict == "LIFT_DETECTED":
             significant_count += 1
@@ -189,7 +191,7 @@ def test_analyze_with_spend_change_returns_iroas():
     data, treated, _ = _make_experiment_data(treated_lift_pct=0.10, seed=42)
     result = analyze_geo_holdout(
         data, treated_geos=treated,
-        pre_period_end="2025-05-05", post_period_start="2025-05-12",
+        pre_period_end=PRE_END, post_period_start=POST_START,
         spend_change=50_000,
     )
     assert result.implied_iroas is not None
@@ -201,7 +203,7 @@ def test_analyze_raises_when_treated_geo_missing():
     with pytest.raises(ValueError, match="not present"):
         analyze_geo_holdout(
             data, treated_geos=["DMA_99"],
-            pre_period_end="2025-05-05", post_period_start="2025-05-12",
+            pre_period_end=PRE_END, post_period_start=POST_START,
         )
 
 
@@ -218,7 +220,7 @@ def test_analyze_summary_returns_string():
     data, treated, _ = _make_experiment_data(seed=42)
     result = analyze_geo_holdout(
         data, treated_geos=treated,
-        pre_period_end="2025-05-05", post_period_start="2025-05-12",
+        pre_period_end=PRE_END, post_period_start=POST_START,
     )
     s = result.summary()
     assert isinstance(s, str) and "Geo Holdout" in s
@@ -228,8 +230,110 @@ def test_analyze_to_dict_serialisable():
     data, treated, _ = _make_experiment_data(seed=42)
     result = analyze_geo_holdout(
         data, treated_geos=treated,
-        pre_period_end="2025-05-05", post_period_start="2025-05-12",
+        pre_period_end=PRE_END, post_period_start=POST_START,
     )
     d = result.to_dict()
     assert "verdict" in d
     assert "measured_lift_pct" in d
+
+
+def _flat_data(post_noise: list[float]) -> pd.DataFrame:
+    """Eight identical flat geos; treated geos are scaled by post_noise after week 8."""
+    dates = pd.date_range("2025-01-06", periods=8 + len(post_noise), freq="W-MON")
+    rows = []
+    for g in range(8):
+        for i, d in enumerate(dates):
+            factor = 1 + post_noise[i - 8] if i >= 8 and g < 3 else 1
+            rows.append({"geo": f"DMA_{g:02d}", "date": d, "revenue": 1000.0 * factor})
+    return pd.DataFrame(rows)
+
+
+def _analyze_flat(post_noise: list[float]) -> GeoHoldoutResult:
+    return analyze_geo_holdout(
+        _flat_data(post_noise), treated_geos=["DMA_00", "DMA_01", "DMA_02"],
+        pre_period_end="2025-02-24", post_period_start="2025-03-03",
+    )
+
+
+def test_noisy_near_zero_lift_is_inconclusive_not_no_effect():
+    result = _analyze_flat([0.2, -0.2, 0.2, -0.2])
+    assert abs(result.measured_lift_pct) < 0.005
+    assert result.verdict == "INCONCLUSIVE"
+
+
+def test_tight_near_zero_lift_is_no_effect():
+    result = _analyze_flat([0.002, -0.002, 0.002, -0.002])
+    assert result.verdict == "NO_EFFECT"
+
+
+def test_consistent_lift_in_every_geo_is_detected():
+    result = _analyze_flat([0.3, 0.29, 0.31, 0.3])
+    assert result.verdict == "LIFT_DETECTED"
+    assert result.p_value < 0.001
+    assert "p-value:             <0.001" in result.summary()
+
+
+def _drifting_market(seed: int, n_geos: int = 10, n_weeks: int = 30) -> pd.DataFrame:
+    """No treatment, but each geo's revenue wanders for weeks at a time."""
+    rng = np.random.default_rng(seed)
+    drift = np.zeros((n_weeks, n_geos))
+    for t in range(1, n_weeks):
+        drift[t] = 0.8 * drift[t - 1] + rng.normal(0, 0.03, n_geos)
+    dates = pd.date_range("2025-01-06", periods=n_weeks, freq="W-MON")
+    wide = pd.DataFrame(
+        100_000 * np.exp(drift), index=dates, columns=[f"DMA_{g:02d}" for g in range(n_geos)]
+    )
+    return wide.rename_axis("date").reset_index().melt("date", var_name="geo", value_name="revenue")
+
+
+def _analyze_market(data: pd.DataFrame) -> GeoHoldoutResult:
+    dates = sorted(data["date"].unique())
+    return analyze_geo_holdout(
+        data, treated_geos=["DMA_00", "DMA_01", "DMA_02"],
+        pre_period_end=dates[-5], post_period_start=dates[-4],
+    )
+
+
+def test_false_positive_rate_is_near_nominal_when_geos_drift():
+    results = [_analyze_market(_drifting_market(seed)) for seed in range(200)]
+    # 5% expected; 10% is over three standard errors above that.
+    assert np.mean([r.is_significant for r in results]) < 0.10
+    for r in results:
+        lo, hi = r.confidence_interval
+        assert lo < r.measured_lift_pct < hi
+        assert r.is_significant == (lo > 0 or hi < 0)
+
+
+def test_two_geos_are_inconclusive_with_a_reason():
+    data = _drifting_market(0)
+    two = data[data["geo"].isin(["DMA_00", "DMA_09"])]
+    dates = sorted(two["date"].unique())
+    result = analyze_geo_holdout(
+        two, treated_geos=["DMA_00"], pre_period_end=dates[-5], post_period_start=dates[-4]
+    )
+    assert result.verdict == "INCONCLUSIVE"
+    assert "at least 3 geos" in result.rationale
+
+
+def test_geo_launched_during_the_test_is_excluded():
+    data = _drifting_market(0)
+    dates = sorted(data["date"].unique())
+    launched = data[data["geo"] == "DMA_09"].assign(geo="NEW")
+    launched = launched[launched["date"] >= dates[-4]]
+    result = _analyze_market(pd.concat([data, launched]))
+    assert result.measured_lift_pct == _analyze_market(data).measured_lift_pct
+    assert "NEW" not in result.control_geos
+    assert "NEW" in result.rationale
+
+
+def test_design_mde_is_detected_at_about_the_promised_rate():
+    detected = []
+    for seed in range(150):
+        data = _drifting_market(seed)
+        dates = sorted(data["date"].unique())
+        treated = ["DMA_00", "DMA_01", "DMA_02"]
+        design = design_geo_holdout(data[data["date"] < dates[-4]], treated_geos=treated)
+        lifted = data["geo"].isin(treated) & (data["date"] >= dates[-4])
+        data.loc[lifted, "revenue"] *= 1 + design.minimum_detectable_effect
+        detected.append(_analyze_market(data).is_significant)
+    assert np.mean(detected) == pytest.approx(0.8, abs=0.12)
