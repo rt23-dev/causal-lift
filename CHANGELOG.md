@@ -5,6 +5,37 @@ All notable changes to `causal-lift` will be documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- ``family_column`` in ``design_geo_holdout`` and ``analyze_geo_holdout`` —
+  treat and compare whole product families, so sales that switch from a paused
+  SKU to a sibling are not counted as ad effect.  Families are drawn at random.
+- ``assignment`` and ``seed`` in ``design_geo_holdout``.  Designs without
+  families still use similarity matching unless ``assignment="random"``.
+- A warning when SKU-level tests are run without families.
+- ``examples/substitution_check.py`` — reported against true return when
+  shoppers switch products.
+
+- Playground: family tests for ASIN and SKU holdouts, from design to result, and
+  library warnings shown on the experiment page.
+
+### Changed
+- The Amazon SKU example pauses whole families, and its simulated shoppers
+  switch between sibling products.
+
+### Fixed
+- Playground: the holdout forms' settings never reached the server, so designs
+  always used the defaults and results could not be analysed.
+- Playground: on a single-server deployment, the emailed sign-in link opens the
+  app instead of showing JSON.
+- Playground: refreshing or directly opening an experiment page on a
+  single-server deployment shows the page instead of JSON.  API routes moved
+  under ``/api``; ``/health`` is unchanged.
+- Playground: owners could not open their own private experiments.
+- Playground: numeric SKUs keep their leading zeros, and designs too small to
+  test no longer fail to save.
+
 ## [0.7.0] — 2026-12-27
 
 First release on PyPI, published as ``causal-lift-geo``.

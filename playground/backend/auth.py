@@ -28,7 +28,8 @@ SESSION_COOKIE = "cl_session"
 
 async def send_magic_link(email: str, token: str) -> None:
     """Deliver the magic-link URL to the given email."""
-    link = f"{APP_URL}/auth/verify?token={token}"
+    # The app page, not /api/auth/verify, which returns JSON.
+    link = f"{APP_URL.rstrip('/')}/?token={token}"
 
     if EMAIL_PROVIDER == "console" or not RESEND_API_KEY:
         # Dev mode — print the link so the developer can click it.
