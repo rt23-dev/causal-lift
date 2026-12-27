@@ -1,6 +1,7 @@
 import { ArrowLeft } from "lucide-react";
 import { useEffect, useState } from "react";
 import { analyzeHoldout, type Experiment, getExperiment } from "../api";
+import { FamilyField, PRODUCT_UNITS } from "../components/FamilyField";
 
 interface Props {
   experimentId: string;
@@ -88,8 +89,8 @@ function DesignView({ exp, onCreated }: { exp: Experiment; onCreated: (id: strin
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <Stat label="Treated units" value={d.treated_geos.length} />
-          <Stat label="Control units" value={d.control_geos.length} />
+          <Stat label="Treated units" value={countLabel(d.treated_geos, d.treated_families)} />
+          <Stat label="Control units" value={countLabel(d.control_geos, d.control_families)} />
           <Stat label="Duration" value={`${d.duration_weeks} wks`} />
           <Stat
             label="Sig level"
@@ -98,10 +99,24 @@ function DesignView({ exp, onCreated }: { exp: Experiment; onCreated: (id: strin
         </div>
 
         <div className="bg-slate-50 rounded-xl p-4 space-y-2 text-sm">
-          <div className="flex justify-between">
-            <span className="text-slate-500">Treated</span>
-            <span className="font-mono text-slate-800">{d.treated_geos.join(", ")}</span>
+          {d.treated_families && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Treated families</span>
+              <span className="font-mono text-slate-800 text-right">
+                {d.treated_families.join(", ")}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between gap-4">
+            <span className="text-slate-500 shrink-0">Treated units</span>
+            <span className="font-mono text-slate-800 text-right">{d.treated_geos.join(", ")}</span>
           </div>
+          {d.assignment === "random" && (
+            <div className="flex justify-between">
+              <span className="text-slate-500">Assignment</span>
+              <span className="font-semibold text-slate-800">Random (seed {d.seed})</span>
+            </div>
+          )}
           <div className="flex justify-between">
             <span className="text-slate-500">Power at expected lift</span>
             <span className="font-semibold text-slate-800">
@@ -111,7 +126,7 @@ function DesignView({ exp, onCreated }: { exp: Experiment; onCreated: (id: strin
           <div className="flex justify-between">
             <span className="text-slate-500">Min detectable effect (80% power)</span>
             <span className="font-semibold text-slate-800">
-              {(d.minimum_detectable_effect * 100).toFixed(1)}%
+              {percent(d.minimum_detectable_effect)}
             </span>
           </div>
           <div className="flex justify-between">
@@ -126,12 +141,14 @@ function DesignView({ exp, onCreated }: { exp: Experiment; onCreated: (id: strin
         </div>
 
         <p className="text-xs text-slate-500 leading-relaxed">{d.rationale}</p>
+        <Warnings items={d.warnings} />
       </div>
 
       <AddResultPanel
         parentId={exp.id}
         treatedUnits={d.treated_geos}
         unitColumn={cfg.unit_column}
+        familyColumn={cfg.family_column ?? ""}
         onCreated={onCreated}
       />
     </>
@@ -142,14 +159,17 @@ function AddResultPanel({
   parentId,
   treatedUnits,
   unitColumn,
+  familyColumn,
   onCreated,
 }: {
   parentId: string;
   treatedUnits: string[];
   unitColumn: string;
+  familyColumn: string;
   onCreated: (id: string) => void;
 }) {
   const [file, setFile] = useState<File | null>(null);
+  const [family, setFamily] = useState(familyColumn);
   const [preEnd, setPreEnd] = useState("");
   const [postStart, setPostStart] = useState("");
   const [spendChange, setSpendChange] = useState<string>("");
@@ -172,6 +192,7 @@ function AddResultPanel({
         treated_units: treatedUnits,
         spend_change: spendChange ? parseFloat(spendChange) : undefined,
         unit_column: unitColumn,
+        family_column: family.trim() || undefined,
       });
       onCreated(exp.id);
     } catch (err) {
@@ -212,6 +233,8 @@ function AddResultPanel({
           {file ? file.name : "Upload post-experiment CSV"}
         </p>
       </label>
+
+      {PRODUCT_UNITS.includes(unitColumn) && <FamilyField value={family} onChange={setFamily} />}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <DateField label="Pre-period ends" value={preEnd} onChange={setPreEnd} />
@@ -283,7 +306,7 @@ const VERDICT_STYLE: Record<string, { bg: string; text: string; label: string }>
 function ResultView({ exp }: { exp: Experiment }) {
   const r = exp.payload.result;
   const style = VERDICT_STYLE[r.verdict] ?? VERDICT_STYLE.INCONCLUSIVE;
-  const [ciLo, ciHi] = r.confidence_interval as [number, number];
+  const [ciLo, ciHi] = r.confidence_interval as [number | null, number | null];
 
   return (
     <>
@@ -307,7 +330,7 @@ function ResultView({ exp }: { exp: Experiment }) {
           />
           <Stat
             label="95% CI"
-            value={`[${(ciLo * 100).toFixed(1)}%, ${(ciHi * 100).toFixed(1)}%]`}
+            value={ciLo === null ? "Not testable" : `[${percent(ciLo)}, ${percent(ciHi)}]`}
           />
           {r.implied_iroas !== null && r.implied_iroas !== undefined && (
             <Stat label="Implied iROAS" value={`${r.implied_iroas.toFixed(2)}x`} />
@@ -321,13 +344,23 @@ function ResultView({ exp }: { exp: Experiment }) {
         </div>
 
         <div className="bg-slate-50 rounded-xl p-4 space-y-2 text-sm">
-          <div className="flex justify-between">
-            <span className="text-slate-500">Treated units</span>
-            <span className="font-mono text-slate-800">{r.treated_geos.join(", ")}</span>
+          {r.treated_families && (
+            <div className="flex justify-between gap-4">
+              <span className="text-slate-500">Treated families</span>
+              <span className="font-mono text-slate-800 text-right">
+                {r.treated_families.join(", ")}
+              </span>
+            </div>
+          )}
+          <div className="flex justify-between gap-4">
+            <span className="text-slate-500 shrink-0">Treated units</span>
+            <span className="font-mono text-slate-800 text-right">{r.treated_geos.join(", ")}</span>
           </div>
           <div className="flex justify-between">
-            <span className="text-slate-500"># controls</span>
-            <span className="font-semibold text-slate-800">{r.control_geos.length}</span>
+            <span className="text-slate-500">Controls</span>
+            <span className="font-semibold text-slate-800">
+              {countLabel(r.control_geos, r.control_families)}
+            </span>
           </div>
           <div className="flex justify-between">
             <span className="text-slate-500">Pre-period weekly average (treated)</span>
@@ -350,6 +383,7 @@ function ResultView({ exp }: { exp: Experiment }) {
         </div>
 
         <p className="text-xs text-slate-500 leading-relaxed">{r.rationale}</p>
+        <Warnings items={r.warnings} />
       </div>
     </>
   );
@@ -394,6 +428,28 @@ function MmmView({ exp }: { exp: Experiment }) {
 }
 
 // ── Small UI primitives ───────────────────────────────────────────────────────
+
+/** The API sends null when a figure could not be calculated. */
+function percent(value: number | null): string {
+  return value === null ? "—" : `${(value * 100).toFixed(1)}%`;
+}
+
+function countLabel(units: string[], families?: string[] | null): string {
+  if (!families) return String(units.length);
+  return `${units.length} in ${families.length} ${families.length === 1 ? "family" : "families"}`;
+}
+
+/** Experiments saved before warnings existed have none. */
+function Warnings({ items }: { items?: string[] }) {
+  if (!items?.length) return null;
+  return (
+    <ul className="bg-amber-50 border border-amber-200 rounded-xl p-3 text-sm text-amber-800 space-y-1">
+      {items.map((w) => (
+        <li key={w}>{w}</li>
+      ))}
+    </ul>
+  );
+}
 
 function Stat({
   label,

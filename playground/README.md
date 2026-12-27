@@ -23,6 +23,15 @@ cd playground/frontend && npm install && npm run dev
 #    The magic link prints to the uvicorn console (dev mode).
 ```
 
+### Tests
+
+```bash
+pip install pytest
+python -m pytest playground/tests
+```
+
+CI does not run these; it installs only the library.
+
 ## Deploy to Fly.io
 
 ```bash

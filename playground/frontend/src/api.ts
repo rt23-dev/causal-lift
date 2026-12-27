@@ -1,22 +1,23 @@
 /** Typed API client for the playground backend (cookies handle auth). */
 
-const BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+const BASE = `${import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000"}/api`;
+
+async function errorMessage(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    const { detail } = JSON.parse(text);
+    return typeof detail === "string" ? detail : text;
+  } catch {
+    return text;
+  }
+}
 
 async function request<T>(path: string, opts: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BASE}${path}`, {
     credentials: "include",
     ...opts,
   });
-  if (!res.ok) {
-    let msg: string;
-    try {
-      const body = await res.json();
-      msg = body.detail ?? JSON.stringify(body);
-    } catch {
-      msg = await res.text();
-    }
-    throw new Error(msg);
-  }
+  if (!res.ok) throw new Error(await errorMessage(res));
   return res.json() as Promise<T>;
 }
 
@@ -110,6 +111,7 @@ export interface HoldoutDesignConfig {
   expected_lift_pct: number;
   significance_level: number;
   unit_column: string;
+  family_column?: string;
   treated_units?: string[];
 }
 
@@ -125,7 +127,7 @@ export async function designHoldout(
     body: form,
     credentials: "include",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await errorMessage(res));
   const body = await res.json();
   return body.experiment;
 }
@@ -139,6 +141,7 @@ export interface HoldoutAnalyzeConfig {
   treated_units: string[];
   spend_change?: number;
   unit_column: string;
+  family_column?: string;
 }
 
 export async function analyzeHoldout(
@@ -153,7 +156,7 @@ export async function analyzeHoldout(
     body: form,
     credentials: "include",
   });
-  if (!res.ok) throw new Error(await res.text());
+  if (!res.ok) throw new Error(await errorMessage(res));
   const body = await res.json();
   return body.experiment;
 }

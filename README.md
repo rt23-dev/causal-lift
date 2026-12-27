@@ -37,26 +37,29 @@ pip install causal-lift-geo
 import causal_lift as cl
 import pandas as pd
 
-# 16+ weeks of revenue history per ASIN
+# 16+ weeks of revenue history per ASIN, with a "family" column that groups
+# products shoppers swap between (e.g. every protein flavour)
 baseline = pd.read_csv("amazon_sales_by_asin.csv", parse_dates=["date"])
 
 # STEP 1 — design the experiment
 design = cl.design_geo_holdout(
     baseline,
     geo_column="asin",       # works equally well with "dma", "region", "store_id"
-    n_treated=3,
+    family_column="family",  # pause whole families, drawn at random
+    n_treated=2,             # number of families
     duration_weeks=4,
-    expected_lift_pct=0.08,  # we expect ~8% revenue change from pausing ads
+    expected_lift_pct=0.12,  # we expect ~12% revenue change from pausing ads
 )
 print(design.summary())
-# → Selected 3 ASINs to pause for 4 weeks. MDE = 5.5% at 80% power.
+# → Selected 2 of 6 families to pause for 4 weeks. MDE = 4.5% at 80% power.
 
-# STEP 2 — pause Sponsored Products on the treated ASINs for 4 weeks
+# STEP 2 — pause Sponsored Products on every ASIN in design.treated_geos
 
 # STEP 3 — analyse what actually happened
 result = cl.analyze_geo_holdout(
     experiment_revenue,
     geo_column="asin",
+    family_column="family",
     treated_geos=design.treated_geos,
     pre_period_end="2025-04-21",
     post_period_start="2025-04-28",
@@ -65,22 +68,36 @@ result = cl.analyze_geo_holdout(
 print(result.summary())
 ```
 
-Sample output:
+Sample output, from simulated data where the true net change is -12%:
 
 ```
 Verdict:             NEGATIVE_LIFT
-Measured lift:       -9.0%
-95% CI:              [-14.5%, -3.2%]
-p-value:             0.007
+Measured lift:       -14.0%
+95% CI:              [-18.8%, -8.8%]
+p-value:             0.002
 
-Treated ASINs:       B0C2PROTEIN-CHC, B0C1PROTEIN-VAN, B0E2BCAA-BBRY
+Treated families:    GREENS, HYDRATE
 Spend change:        $-120,000
-Implied iROAS:       0.75x
-
-Rationale: Pausing ads on the treated ASINs caused revenue to drop 9%
-relative to the 9 control ASINs. Amazon Sponsored Products IS causally
-incremental on these SKUs, but at 0.75x iROAS — below break-even.
+Implied iROAS:       1.36x
 ```
+
+### Why whole families
+
+If you pause ads on vanilla protein, some shoppers buy chocolate instead. When chocolate is a control, that sale counts twice: vanilla falls and chocolate rises, so the ads look better than they are. Testing whole families nets the switch out.
+
+400 simulated markets, 30 SKUs in 10 families, 9 SKUs paused at random:
+
+| Lost sales that switch | True iROAS | SKU-level test | CI covers truth | Family-level test | CI covers truth |
+|---|---|---|---|---|---|
+| none | 1.00 | 0.99 | 96% | 1.00 | 95% |
+| 25% to siblings | 0.75 | 1.00 | 22% | 0.75 | 95% |
+| 50% to siblings | 0.50 | 1.01 | 3% | 0.50 | 95% |
+| 40% to siblings, 10% to other families | 0.50 | 1.01 | 0% | 0.61 | 84% |
+| 50% to other families | 0.50 | 1.01 | 0% | 1.06 | 0% |
+
+Two limits. The families must match how shoppers really substitute: the last rows show what happens when they don't. And a family test has fewer independent units, so it needs a larger effect (here 5.1% instead of 3.5%). Reproduce with [`examples/substitution_check.py`](examples/substitution_check.py).
+
+If a past test paused only part of a family, pass `family_column` to `analyze_geo_holdout` anyway. It compares whole families, so the switching still nets out.
 
 The same workflow drives TV/OOH/podcast holdouts — pass `geo_column="dma"` instead of `"asin"` and you have a billboard incrementality test. See [`examples/billboard_holdout.py`](examples/billboard_holdout.py) and [`examples/amazon_sku_holdout.py`](examples/amazon_sku_holdout.py).
 
@@ -88,7 +105,7 @@ The same workflow drives TV/OOH/podcast holdouts — pass `geo_column="dma"` ins
 
 | Module | What it does |
 |---|---|
-| `cl.design_geo_holdout` | Pre-experiment: pick treated/control units, compute statistical power, report minimum detectable effect at 80% power |
+| `cl.design_geo_holdout` | Pre-experiment: pick treated/control units (whole product families at random with `family_column`), compute statistical power, report minimum detectable effect at 80% power |
 | `cl.analyze_geo_holdout` | Post-experiment: diff-in-diff that must pass two t-tests (across geos and across periods), verdict (`LIFT_DETECTED` / `NEGATIVE_LIFT` / `NO_EFFECT` / `INCONCLUSIVE`), implied iROAS |
 | `cl.placebo_test` | Fake holdouts on revenue where nothing changed: how often the analysis reports a significant result anyway |
 | `cl.RegressionMMM` | Multi-channel MMM with auto-tuned adstock, HAC standard errors, four safety gates that refuse confident-wrong recommendations |
@@ -138,7 +155,7 @@ Regression tests pin the library against Meta Robyn's standard MMM benchmark dat
 
 ## Reading guide
 
-- **First time?** Start with [`examples/amazon_sku_holdout.py`](examples/amazon_sku_holdout.py) — runnable end-to-end, recovers a known 8% lift exactly.
+- **First time?** Start with [`examples/amazon_sku_holdout.py`](examples/amazon_sku_holdout.py) — runnable end-to-end on simulated data with a known answer.
 - **Coming from physical media?** See [`examples/billboard_holdout.py`](examples/billboard_holdout.py) — same workflow, geo unit instead of SKU.
 - **Want to understand the safety gates?** See [`docs/case-studies.md`](docs/case-studies.md) — Acme Skincare walkthrough where all four gates fire and the library refuses to give bad answers.
 - **Strategic / commercial?** See [`docs/product-brief.md`](docs/product-brief.md) — pricing, ICP, competitive position.

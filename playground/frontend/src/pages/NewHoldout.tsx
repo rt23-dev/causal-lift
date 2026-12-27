@@ -1,6 +1,7 @@
 import { ArrowLeft } from "lucide-react";
 import { useState } from "react";
 import { designHoldout } from "../api";
+import { FamilyField, PRODUCT_UNITS } from "../components/FamilyField";
 
 interface Props {
   onBack: () => void;
@@ -18,11 +19,14 @@ export default function NewHoldout({ onBack, onCreated }: Props) {
   const [file, setFile] = useState<File | null>(null);
   const [name, setName] = useState("");
   const [unitCol, setUnitCol] = useState("geo");
+  const [familyCol, setFamilyCol] = useState("family");
   const [nTreated, setNTreated] = useState(3);
   const [durationWeeks, setDurationWeeks] = useState(4);
   const [expectedLiftPct, setExpectedLiftPct] = useState(5);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+
+  const family = PRODUCT_UNITS.includes(unitCol) ? familyCol.trim() : "";
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -40,6 +44,7 @@ export default function NewHoldout({ onBack, onCreated }: Props) {
         expected_lift_pct: expectedLiftPct / 100,
         significance_level: 0.05,
         unit_column: unitCol,
+        family_column: family || undefined,
       });
       onCreated(exp.id);
     } catch (err) {
@@ -104,6 +109,10 @@ export default function NewHoldout({ onBack, onCreated }: Props) {
             </div>
           </div>
 
+          {PRODUCT_UNITS.includes(unitCol) && (
+            <FamilyField value={familyCol} onChange={setFamilyCol} />
+          )}
+
           {/* CSV upload */}
           <div>
             <label className="block text-sm font-semibold text-slate-700 mb-2">
@@ -138,6 +147,11 @@ export default function NewHoldout({ onBack, onCreated }: Props) {
                   </p>
                   <p className="text-xs text-slate-500 mt-1">
                     Required columns: <code>date</code>, <code>{selectedUnit.value}</code>,{" "}
+                    {family && (
+                      <>
+                        <code>{family}</code>,{" "}
+                      </>
+                    )}
                     <code>revenue</code>
                   </p>
                   <p className="text-xs text-slate-400 mt-2">click to browse</p>
@@ -149,7 +163,7 @@ export default function NewHoldout({ onBack, onCreated }: Props) {
           {/* Design knobs */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <Field
-              label="# treated units"
+              label={family ? "# treated families" : "# treated units"}
               value={nTreated}
               onChange={setNTreated}
               min={1}

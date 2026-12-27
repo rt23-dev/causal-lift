@@ -60,7 +60,7 @@ At 10 brands on the $5K/month embedded tier = $600K ARR. At 40 brands = $2.4M AR
 - ✅ `loaders.load_amazon_sales_csv` — Business Reports → Detail Page Sales by ASIN
 - ✅ `loaders.load_walmart_ads_csv` — Walmart Connect Ad Center exports
 - ✅ Plus all v0.4 capability: `RegressionMMM`, `GeoMMM`, safety gates, `recommend_reallocation`
-- ✅ End-to-end SKU holdout demo measuring a known 8% drop as 9.0% (95% CI 3.2% to 14.5%)
+- ✅ End-to-end SKU holdout demo measuring a known 12% net drop as 14.0% (95% CI 8.8% to 18.8%)
 - ✅ 89 tests, ruff clean, CI green on Python 3.9–3.12
 
 ## What's still to build

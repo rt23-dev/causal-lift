@@ -10,10 +10,11 @@ mid-volume SKUs are doing real incremental work.
 
 The product layer:
 
-1.  **Pre-experiment design.**  Given baseline weekly organic-revenue
-    history across 12 ASINs, pick the 3 ASINs to pause for 4 weeks
-    (treated set) and the 9 ASINs to keep running (control set).  Report
-    the lift this experiment can credibly detect.
+1.  **Pre-experiment design.**  Given weekly revenue history for 12 ASINs in
+    6 product families, draw 2 families at random to pause for 4 weeks and
+    keep the other 4 running.  Whole families are paused because a shopper
+    who stops seeing the vanilla protein ad may buy chocolate instead.
+    Report the lift this experiment can credibly detect.
 
 2.  **Post-experiment analysis.**  Given actual revenue per ASIN over the
     treated window, compute the causal lift and the implied iROAS on the
@@ -36,17 +37,22 @@ import causal_lift as cl
 ASIN_PORTFOLIO = [
     "B0A1ENERGY-LMN",   # flagship energy, lemon
     "B0A2ENERGY-CHRY",  # flagship energy, cherry
-    "B0A3ENERGY-MNGO",  # flagship energy, mango
     "B0B1HYDRATE-ORG",  # hydration mix, original
     "B0B2HYDRATE-RPB",  # hydration mix, raspberry
-    "B0B3HYDRATE-COCO", # hydration mix, coconut
     "B0C1PROTEIN-VAN",  # protein shake, vanilla
     "B0C2PROTEIN-CHC",  # protein shake, chocolate
     "B0D1KETO-MCT",     # MCT oil
+    "B0D2KETO-CAPS",    # MCT capsules
     "B0E1BCAA-WTRM",    # BCAAs, watermelon
     "B0E2BCAA-BBRY",    # BCAAs, blueberry
-    "B0F1GREENS-MINT",  # greens powder
+    "B0F1GREENS-MINT",  # greens powder, mint
+    "B0F2GREENS-BRRY",  # greens powder, berry
 ]
+
+
+def family(asin: str) -> str:
+    """'B0C1PROTEIN-VAN' -> 'PROTEIN'. Use your own product categories here."""
+    return asin[4:].split("-")[0]
 
 
 def make_ridgebev_baseline(seed: int = 19) -> pd.DataFrame:
@@ -63,7 +69,8 @@ def make_ridgebev_baseline(seed: int = 19) -> pd.DataFrame:
         noise = rng.normal(0, 2_500, n_weeks)
         rev = (common_trend * size + noise).clip(8_000, None)
         for i, d in enumerate(dates):
-            rows.append({"asin": asin, "date": d, "revenue": float(rev[i])})
+            rows.append({"asin": asin, "family": family(asin), "date": d,
+                         "revenue": float(rev[i])})
     return pd.DataFrame(rows)
 
 
@@ -71,35 +78,40 @@ def add_post_period(
     baseline: pd.DataFrame,
     treated_skus: list[str],
     duration_weeks: int = 4,
-    true_lift_pct: float = -0.08,    # NEGATIVE lift: pausing ads drops sales 8%
+    ad_effect: float = 0.20,         # a paused ASIN loses 20% of its sales...
+    switch_share: float = 0.40,      # ...but 40% of that goes to its sibling
     seed: int = 23,
 ) -> pd.DataFrame:
     """
     Append a post-period where treated ASINs got their Amazon ads paused.
 
-    Negative lift = revenue drops in treated SKUs by the true incremental
-    contribution of the paid ads. This is the canonical retail-media
-    holdout test: measure the drop, infer the causal lift.
+    Each paused ASIN loses sales, and part of what it loses is picked up by
+    the sibling in its family.  The brand's net loss is therefore
+    ``ad_effect * (1 - switch_share)`` = 12% of treated revenue.
     """
     rng = np.random.default_rng(seed)
     last_date = baseline["date"].max()
     post_dates = pd.date_range(
         last_date + pd.Timedelta(weeks=1), periods=duration_weeks, freq="W-MON"
     )
-    last_per_sku = (
-        baseline.sort_values("date").groupby("asin").tail(1).set_index("asin")["revenue"]
-    )
+    recent = baseline[baseline["date"] > last_date - pd.Timedelta(weeks=4)]
+    recent_per_sku = recent.groupby("asin")["revenue"].mean()
 
     rows = []
     for d in post_dates:
-        for asin, base_rev in last_per_sku.items():
-            organic = base_rev * 1.008
-            noise = rng.normal(0, base_rev * 0.04)
-            rev = organic + noise
-            if asin in treated_skus:
-                # The paid-ad halt drops revenue by `true_lift_pct` (negative)
-                rev *= 1 + true_lift_pct
-            rows.append({"asin": asin, "date": d, "revenue": float(rev)})
+        with_ads = {
+            asin: base * 1.03 * (1 + rng.normal(0, 0.04)) for asin, base in recent_per_sku.items()
+        }
+        sales = dict(with_ads)
+        for asin in treated_skus:
+            lost = with_ads[asin] * ad_effect
+            sibling = next(a for a in with_ads if family(a) == family(asin) and a != asin)
+            sales[asin] -= lost
+            sales[sibling] += lost * switch_share
+        rows += [
+            {"asin": a, "family": family(a), "date": d, "revenue": float(rev)}
+            for a, rev in sales.items()
+        ]
 
     post = pd.DataFrame(rows)
     return pd.concat([baseline, post], ignore_index=True)
@@ -113,7 +125,7 @@ def main() -> None:
     print(" RidgeBev — Amazon Sponsored Products SKU holdout")
     print("=" * 78)
     print()
-    print("Question: are our top-3 ASINs really incremental, or is Amazon's 7-day")
+    print("Question: are our Amazon ads really incremental, or is Amazon's 7-day")
     print("attribution crediting paid ads for sales we'd have made anyway?")
     print()
 
@@ -125,19 +137,22 @@ def main() -> None:
     # ── STEP 1: pre-experiment design ─────────────────────────────────────────
     print("STEP 1 -- Pre-experiment design")
     print("-" * 78)
-    print("Pause Amazon Sponsored Products for 3 ASINs for 4 weeks. Measure the")
-    print("revenue drop relative to the 9 control ASINs that keep advertising.")
+    print("Pause Amazon Sponsored Products for 2 of 6 product families for 4 weeks.")
+    print("Measure the revenue drop relative to the 4 families that keep advertising.")
     print()
 
-    # The geo-holdout machinery generalises to ASINs by passing the ASIN
-    # column as the "geo" unit.
+    # The geo-holdout machinery generalises to ASINs by passing the ASIN column
+    # as the "geo" unit. The families are drawn at random; the seed makes the
+    # draw reproducible.
     design = cl.design_geo_holdout(
         baseline,
-        n_treated=3,
+        n_treated=2,
         duration_weeks=4,
-        expected_lift_pct=0.08,    # we expect ~8% revenue drop in paused SKUs
+        expected_lift_pct=0.12,    # we expect a ~12% net revenue change
         significance_level=0.05,
         geo_column="asin",
+        family_column="family",
+        seed=1,
     )
     print(design.summary())
     print()
@@ -147,14 +162,14 @@ def main() -> None:
     print("STEP 2 -- Experiment runs (simulated here)")
     print("-" * 78)
     print(f"Treated ASINs pause Amazon spend for {4} weeks.")
-    print("True causal lift baked in: -8% revenue drop in treated SKUs.")
+    print("Baked in: each paused ASIN loses 20% of sales, and 40% of that goes to its")
+    print("sibling, so the brand's true net loss is 12%.")
     print("Spend savings during pause: $120,000 ($30K/wk x 4 wks).")
     print()
     experiment = add_post_period(
         baseline,
         treated_skus=design.treated_geos,
         duration_weeks=4,
-        true_lift_pct=-0.08,
     )
 
     # ── STEP 3: post-experiment analysis ──────────────────────────────────────
@@ -171,6 +186,7 @@ def main() -> None:
         post_period_start=post_start,
         spend_change=-120_000,    # net change is NEGATIVE: we paused spend
         geo_column="asin",
+        family_column="family",
     )
     print(result.summary())
     print()
@@ -184,8 +200,8 @@ def main() -> None:
     measured_drop = -result.measured_lift_pct
     if result.verdict in ("LIFT_DETECTED", "NEGATIVE_LIFT"):
         if measured_drop > 0:
-            print(f"[YES] Pausing ads on the treated ASINs dropped revenue by {measured_drop:.1%}.")
-            print("      Amazon Sponsored Products IS causally incremental on these SKUs.")
+            print(f"[YES] Pausing ads on the treated families dropped revenue by {measured_drop:.1%}.")
+            print("      Amazon Sponsored Products IS causally incremental here, net of switching.")
             if result.implied_iroas:
                 print(f"      Implied iROAS on paused spend: {result.implied_iroas:.2f}x.")
         else:
@@ -200,7 +216,7 @@ def main() -> None:
         print(f"[?]   Verdict: {result.verdict}.")
         print("      Estimate too imprecise. Run longer or with more SKUs in the test.")
     print()
-    print("(Next test: re-run on the OTHER 9 ASINs to find ones that actually move.)")
+    print("(Next test: draw a new random set of families and repeat.)")
 
 
 if __name__ == "__main__":
